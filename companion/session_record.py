@@ -14,6 +14,9 @@ Each session is a folder under data/sessions/ (never committed: it is biometric 
 $NEUROCHAT_DATA/sessions if that is set:
 - meta.json:     what the page sent at the start (screen size, viewing distance, texts), plus srate
 - eeg.csv:       t (seconds from the start), TP9, AF7, AF8, TP10 in µV
+- optics.csv, motion.csv: the headset's other sensors when it streams them (the fNIRS and PPG light
+                 channels at 64 Hz; accelerometer in g and gyroscope in degrees/second at 52 Hz),
+                 t on the same clock, one column per channel
 - events.jsonl:  one stamped event per line, t on the same clock as eeg.csv
 - summary.json:  written at stop: blinks, saccades and clenches found, and how well the detectors
                  caught the calibration dot jumps (the Phase 1 question, on the reader's own head)
@@ -68,7 +71,20 @@ class SessionRecorder:
         srate: Callable[[], float],
         root: Callable[[], Path] = data_root,
         clock: Callable[[], float] = time.monotonic,
+        streams: Callable[[], dict[str, dict]] | None = None,
+        aux_since: Callable[[str, int], tuple[np.ndarray, np.ndarray]]
+        | None = None,
+        eeg_count: Callable[[], int] | None = None,
+        eeg_since: Callable[[int], tuple[np.ndarray, np.ndarray]] | None = None,
     ):
+        """streams() and aux_since(name, seen) are the DeviceManager's: the
+        headset's other sensors, each saved to <name>.csv. Without them only
+        the EEG is recorded.
+
+        eeg_count() and eeg_since(seen), also the DeviceManager's, read the EEG
+        by sample count instead of samples_between's time window, which drops
+        the samples of a chunk stamped before the last pull (about 5% live).
+        """
         self._samples_between = samples_between
         self._channels = channels
         self._srate = srate
@@ -80,6 +96,13 @@ class SessionRecorder:
         self._eeg_file = None
         self._eeg = None
         self._events = None
+        self._eeg_count = eeg_count if eeg_since else None
+        self._eeg_since = eeg_since
+        self._eeg_seen = 0
+        self._streams = streams if aux_since else None
+        self._aux_since = aux_since
+        self._aux_seen: dict[str, int] = {}  # samples read so far, per sensor
+        self._aux_files: dict[str, tuple] = {}  # name → (file, csv writer)
         self.samples = 0
         self.events = 0
 
@@ -125,6 +148,14 @@ class SessionRecorder:
         self._eeg = csv.writer(self._eeg_file)
         self._eeg.writerow(["t", *channels])
         self._events = (path / "events.jsonl").open("w")
+        self._eeg_seen = self._eeg_count() if self._eeg_count else 0
+        # Skip what the other sensors sent before the recording started.
+        self._aux_seen = (
+            {name: info["samples"] for name, info in self._streams().items()}
+            if self._streams
+            else {}
+        )
+        self._aux_files = {}
         self.samples = self.events = 0
         self.path = path
         return self.status()
@@ -134,7 +165,15 @@ class SessionRecorder:
         if not self.active:
             return 0
         now = self._clock()
-        times, eeg = self._samples_between(self._cursor, now)
+        if self._eeg_count:
+            if self._eeg_count() < self._eeg_seen:
+                self._eeg_seen = 0  # the headset reconnected
+            times, eeg = self._eeg_since(self._eeg_seen)
+            self._eeg_seen += len(times)
+            keep = np.asarray(times) > self.t0
+            times, eeg = np.asarray(times)[keep], np.asarray(eeg)[:, keep]
+        else:
+            times, eeg = self._samples_between(self._cursor, now)
         self._cursor = now
         if len(times):
             rows = np.column_stack(
@@ -145,7 +184,37 @@ class SessionRecorder:
             )
             self._eeg_file.flush()
             self.samples += len(times)
+        self._pull_aux()
         return len(times)
+
+    def _pull_aux(self) -> None:
+        """Copy the other sensors' new samples into <name>.csv, by count so
+        none is repeated or skipped.
+        """
+        if not self._streams:
+            return
+        for name, info in self._streams().items():
+            seen = self._aux_seen.get(name, 0)
+            if info["samples"] < seen:
+                seen = 0  # the headset reconnected and its count restarted
+            times, data = self._aux_since(name, seen)
+            self._aux_seen[name] = seen + len(times)
+            keep = np.asarray(times) > self.t0
+            if not keep.any():
+                continue
+            if name not in self._aux_files:
+                f = (self.path / f"{name}.csv").open("w", newline="")
+                writer = csv.writer(f)
+                writer.writerow(["t", *info["channels"]])
+                self._aux_files[name] = (f, writer)
+            f, writer = self._aux_files[name]
+            rows = np.column_stack(
+                [np.asarray(times)[keep] - self.t0, np.asarray(data).T[keep]]
+            )
+            writer.writerows(
+                [f"{r[0]:.4f}", *(f"{v:.6f}" for v in r[1:])] for r in rows
+            )
+            f.flush()
 
     def event(self, msg: dict) -> dict:
         if not self.active:
@@ -166,6 +235,8 @@ class SessionRecorder:
         self.pull()
         self._eeg_file.close()
         self._events.close()
+        for f, _ in self._aux_files.values():
+            f.close()
         path, self.path = self.path, None
         summary = summarize(path)
         (path / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -198,6 +269,43 @@ def load_session(
     return t, rows[:, 1:].T, float(srate), events, meta
 
 
+def load_aux(
+    path: str | Path, name: str
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """(t, channels × samples, channel names) for one of a saved session's
+    other sensors ("optics" or "motion"); empty if it wasn't recorded.
+    """
+    file = Path(path) / f"{name}.csv"
+    if not file.exists():
+        return np.zeros(0), np.zeros((0, 0)), []
+    with file.open(newline="") as f:
+        reader = csv.reader(f)
+        channels = next(reader, ["t"])[1:]
+        rows = np.array([[float(v) for v in r] for r in reader if r]).reshape(
+            -1, 1 + len(channels)
+        )
+    return rows[:, 0], rows[:, 1:].T, channels
+
+
+def aux_summary(path: str | Path) -> dict:
+    """What a saved session holds of the other sensors: channels, samples and
+    the sample rate it came to, by name.
+    """
+    out = {}
+    for file in sorted(Path(path).glob("*.csv")):
+        if file.name == "eeg.csv":
+            continue
+        t, _, channels = load_aux(path, file.stem)
+        out[file.stem] = {
+            "channels": channels,
+            "samples": int(len(t)),
+            "srate": round((len(t) - 1) / (t[-1] - t[0]), 1)
+            if len(t) > 1 and t[-1] > t[0]
+            else None,
+        }
+    return out
+
+
 def dot_jumps(events: list[dict]) -> list[tuple[float, float]]:
     """(time, signed horizontal degrees) for each calibration dot move."""
     out, last = [], None
@@ -218,6 +326,9 @@ def summarize(path: str | Path) -> dict:
         "samples": int(len(t)),
         "events": len(events),
     }
+    streams = aux_summary(path)
+    if streams:
+        out["streams"] = streams
     if len(t) < srate * 5:
         out["note"] = "Less than 5 seconds of EEG: was the headset streaming?"
         return out
@@ -269,6 +380,10 @@ def record_router(device) -> APIRouter:
         device.samples_between,
         lambda: device.backend.channels,
         lambda: device.backend.srate,
+        streams=device.streams,
+        aux_since=device.aux_since,
+        eeg_count=device.eeg_count,
+        eeg_since=device.eeg_since,
     )
     pump: dict[str, asyncio.Task | None] = {"task": None}
 

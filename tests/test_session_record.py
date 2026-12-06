@@ -15,6 +15,7 @@ from companion.device import manager as manager_mod
 from companion.device import SimulatedBackend
 from companion.eyedata import synthetic_eyes
 from companion.session_record import dot_jumps
+from companion.session_record import load_aux
 from companion.session_record import load_session
 from companion.session_record import RecordError
 from companion.session_record import SessionRecorder
@@ -190,6 +191,138 @@ def test_record_routes_end_to_end(tmp_path, monkeypatch):
         "events.jsonl",
         "summary.json",
     }
+
+
+class FakeSensors:
+    """streams() and aux_since() over optics that count up as a clock
+    advances, like the DeviceManager's.
+    """
+
+    RATE = 64.0
+    CHANNELS = ["OPTICS_LO_NIR", "OPTICS_RO_NIR"]
+
+    def __init__(self, connected_at, clock):
+        self.connected_at, self.clock = connected_at, clock
+
+    def total(self):
+        return int((self.clock() - self.connected_at) * self.RATE)
+
+    def streams(self):
+        return {
+            "optics": {
+                "channels": self.CHANNELS,
+                "srate": self.RATE,
+                "samples": self.total(),
+            }
+        }
+
+    def aux_since(self, name, seen):
+        values = np.arange(seen, self.total(), dtype=float)
+        times = self.connected_at + (values + 1) / self.RATE
+        return times, np.vstack([values, values / 1000])
+
+
+def test_recorder_saves_the_other_sensors_without_gaps(tmp_path):
+    clock = Clock(500.0)
+    sensors = FakeSensors(490.0, clock)  # streaming for 10 s already
+    rec = SessionRecorder(
+        lambda a, b: (np.zeros(0), np.zeros((4, 0))),
+        lambda: ["TP9", "AF7", "AF8", "TP10"],
+        lambda: SRATE,
+        root=lambda: tmp_path,
+        clock=clock,
+        streams=sensors.streams,
+        aux_since=sensors.aux_since,
+    )
+    rec.start({})
+    for step in (0.37, 1.0, 0.01, 2.5):  # uneven pulls
+        clock.t += step
+        rec.pull()
+    # The headset reconnects: its count restarts from zero.
+    clock.t += 1.0
+    rec.pull()
+    reconnect = clock.t
+    sensors.connected_at = reconnect
+    clock.t += 2.0
+    summary = rec.stop()
+
+    folder = tmp_path / summary["id"]
+    t, data, channels = load_aux(folder, "optics")
+    assert channels == FakeSensors.CHANNELS and data.shape[0] == 2
+    before = int((reconnect - 500.0) * 64)  # nothing from before the start
+    values = data[0]
+    assert values[0] == 10 * 64 and (np.diff(values[:before]) == 1).all()
+    assert len(values) == before + 2 * 64
+    assert list(values[before:]) == list(range(2 * 64))
+    assert t[0] == pytest.approx(1 / 64, abs=1e-4) and (np.diff(t) > 0).all()
+    assert data[1, 5] == pytest.approx(values[5] / 1000, abs=1e-6)
+    assert summary["streams"]["optics"] == {
+        "channels": FakeSensors.CHANNELS,
+        "samples": len(values),
+        "srate": 64.0,
+    }
+    assert load_aux(folder, "motion")[0].size == 0  # never streamed
+
+
+def test_a_connected_headset_records_optics_and_motion(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEUROCHAT_DATA", str(tmp_path))
+    with TestClient(create_app(SimulatedBackend())) as client:
+        client.post("/api/device/scan", params={"timeout": 0.1})
+        client.post("/api/device/connect", json={"address": "SIM-0001"})
+        deadline = time.time() + 5
+        while len(client.get("/api/device").json()["streams"]) < 2:
+            assert time.time() < deadline
+            time.sleep(0.05)
+        assert client.post("/api/record/start", json={}).status_code == 200
+        time.sleep(2.5)
+        summary = client.post("/api/record/stop").json()
+    folder = tmp_path / "sessions" / summary["id"]
+    assert {p.name for p in folder.iterdir()} == {
+        "meta.json",
+        "eeg.csv",
+        "optics.csv",
+        "motion.csv",
+        "events.jsonl",
+        "summary.json",
+    }
+    optics, motion = summary["streams"]["optics"], summary["streams"]["motion"]
+    assert len(optics["channels"]) == 16 and len(motion["channels"]) == 6
+    assert optics["samples"] == pytest.approx(2.5 * 64, rel=0.15)
+    assert motion["samples"] == pytest.approx(2.5 * 52, rel=0.15)
+    t, data, _ = load_aux(folder, "motion")
+    assert data.shape == (6, motion["samples"]) and t[0] > 0
+
+
+class CountingEeg(SimulatedBackend):
+    """Its EEG counts up, so a skipped or repeated sample shows."""
+
+    def read(self):
+        data = super().read()
+        n = data.shape[1]
+        return np.tile(
+            np.arange(self._sent - n, self._sent, dtype=float), (4, 1)
+        )
+
+
+def test_a_live_recording_keeps_every_eeg_sample(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEUROCHAT_DATA", str(tmp_path))
+    with TestClient(create_app(CountingEeg())) as client:
+        client.post("/api/device/scan", params={"timeout": 0.1})
+        client.post("/api/device/connect", json={"address": "SIM-0001"})
+        deadline = time.time() + 5
+        while client.get("/api/device").json()["state"] != "streaming":
+            assert time.time() < deadline
+            time.sleep(0.05)
+        time.sleep(0.3)
+        assert client.post("/api/record/start", json={}).status_code == 200
+        time.sleep(3.2)  # several one-second pulls, out of step with the poll
+        summary = client.post("/api/record/stop").json()
+    t, eeg, _, _, _ = load_session(tmp_path / "sessions" / summary["id"])
+    values = eeg[0]
+    assert len(values) == pytest.approx(3.2 * 256, rel=0.1)
+    assert values[0] > 0  # nothing from before the recording started
+    assert (np.diff(values) == 1).all()  # none skipped, none repeated
+    assert t[0] > 0 and (np.diff(t) > 0).all()
 
 
 def test_record_page_is_served():

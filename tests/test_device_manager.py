@@ -116,3 +116,114 @@ def test_eeg_between_returns_samples_from_a_time_span():
         await m.disconnect()
 
     run(go())
+
+
+def test_eeg_is_read_by_count_and_times_never_run_backwards(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(manager_mod.time, "monotonic", lambda: clock[0])
+    m = DeviceManager(SimulatedBackend())
+    assert m.eeg_count() == 0 and m.eeg_since()[1].shape == (4, 0)
+    sent = 0
+    for step, n in ((0.1, 26), (0.1, 25), (0.05, 100), (0.1, 26)):  # a burst
+        clock[0] += step
+        m._append(np.tile(np.arange(sent, sent + n, dtype=float), (4, 1)))
+        sent += n
+    assert m.eeg_count() == sent
+    times, eeg = m.eeg_since(26)
+    assert list(eeg[0]) == list(range(26, sent))
+    assert times[-1] == clock[0] and (np.diff(times) > 0).all()
+    assert m.eeg_since(sent)[0].size == 0
+
+
+class CountingBackend(SimulatedBackend):
+    """Its optics count up, so a repeated or skipped sample shows."""
+
+    def read_aux(self):
+        out = super().read_aux()
+        if "optics" in out:
+            n = out["optics"].shape[1]
+            first = self._aux_sent["optics"] - n
+            out["optics"] = np.tile(
+                np.arange(first, first + n, dtype=float), (16, 1)
+            )
+        return out
+
+
+def test_other_sensors_are_kept_and_read_by_count():
+    async def go():
+        m = DeviceManager(CountingBackend())
+        assert m.streams() == {} and m.status()["streams"] == {}
+        await m.scan(timeout=0.1)
+        await m.connect("SIM-0001")
+        await wait_for(lambda: len(m.streams()) == 2)
+        info = m.streams()
+        assert len(info["optics"]["channels"]) == 16
+        assert info["optics"]["srate"] == 64.0
+        assert info["motion"]["channels"][:3] == ["ACC_X", "ACC_Y", "ACC_Z"]
+        assert info["motion"]["srate"] == 52.0
+        # Read the way the recorder does: whatever is new since the last count.
+        seen, got = 0, []
+        for _ in range(8):
+            await asyncio.sleep(0.13)  # out of step with the 0.1 s poll
+            times, data = m.aux_since("optics", seen)
+            assert data.shape == (16, len(times))
+            assert (np.diff(times) > 0).all()
+            seen += len(times)
+            got.append(data[0])
+        values = np.concatenate(got)
+        assert len(values) > 40  # about 1 s at 64 Hz
+        assert values[0] == 0 and (np.diff(values) == 1).all()
+        assert seen == m.streams()["optics"]["samples"]
+        assert m.status()["streams"]["motion"]["samples"] > 20
+        # A still head: gravity on Z.
+        _, motion = m.aux_since("motion")
+        assert motion[2].mean() == pytest.approx(1.0, abs=0.01)
+        assert m.aux_since("nothing")[0].size == 0
+        await m.disconnect()
+        assert m.status()["streams"] == {}
+        # A new connection starts counting again.
+        await m.connect("SIM-0001")
+        await wait_for(lambda: "optics" in m.streams())
+        assert m.streams()["optics"]["samples"] < seen
+        await m.disconnect()
+
+    run(go())
+
+
+def test_other_sensors_hold_only_the_last_buffer(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(manager_mod.time, "monotonic", lambda: clock[0])
+    ring = manager_mod._Ring(SimulatedBackend.aux["motion"])
+    n = 52
+    for i in range(200):  # more than the 180 s buffer
+        clock[0] += 1.0
+        ring.append(np.tile(np.arange(i * n, (i + 1) * n, dtype=float), (6, 1)))
+    assert ring.total == 200 * n
+    times, data = ring.since(0)
+    assert data.shape == (6, 180 * n) and data[0, -1] == 200 * n - 1
+    times, data = ring.since(200 * n - 10)
+    assert list(data[0]) == list(range(200 * n - 10, 200 * n))
+    assert times[-1] == 1200.0 and (np.diff(times) > 0).all()
+    assert ring.since(200 * n)[0].size == 0
+    # A burst (3 s of samples 0.5 s after the last) keeps times increasing.
+    clock[0] += 0.5
+    ring.append(np.zeros((6, 3 * n)))
+    times, _ = ring.since(200 * n - 10)
+    assert times[-1] == 1200.5 and (np.diff(times) > 0).all()
+
+
+class EegOnlyBackend(SimulatedBackend):
+    read_aux = None  # like a backend written before the other sensors
+
+
+def test_a_backend_with_only_eeg_still_streams():
+    async def go():
+        m = DeviceManager(EegOnlyBackend())
+        await m.scan(timeout=0.1)
+        await m.connect("SIM-0001")
+        await wait_for(lambda: m.state == "streaming")
+        await asyncio.sleep(0.3)
+        assert m.streams() == {} and m.status()["streams"] == {}
+        await m.disconnect()
+
+    run(go())

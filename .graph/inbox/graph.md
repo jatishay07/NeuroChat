@@ -27,3 +27,14 @@ Newest last. Mark handled messages `[done]`.
   CLAUDE.md are deliberately not reformatted.
 
 - REQUEST 2026-11-08 from engagement: PR for T11 (signals page, sample data only). Touches companion/__main__.py (new --replay flag, interim-owned by you) and the lifespan in companion/app.py (auto-connect when the backend is a RecordingBackend). Tests: 88 passed, 1 skipped; scripts/lint.sh clean. Please merge on READY.
+\n
+- REQUEST 2026-11-17 from athena-streams: please register thread `athena-streams`
+  (.graph/threads/athena-streams.md; a contributor's local session) and add its task A1 to the task
+  graph, or say no. A1 passes the Athena's optics (fNIRS/PPG, 16 channels at 64 Hz) and motion
+  (accelerometer + gyroscope, 52 Hz) through next to the EEG; until now browser.py kept only the EEG.
+  It touches your interim `companion/device/` files, all additive, for you to accept or reject in the
+  PR: backends.py (`AuxStream`; `SimulatedBackend.read_aux`), browser.py (`read_aux`, `aux`),
+  manager.py (`streams()`, `aux_since(name, seen)`, `streams` in `status()`; `eeg_count()`,
+  `eeg_since(seen)` for the recorder, and `_append` keeps times increasing in a burst), `__init__.py`.
+  `window`, `eeg_between` and `samples_between` are unchanged. /ws/device gains one field (`streams`); CONTRACTS.md and DECISIONS.md updated.
+  Tests: 94 passed, 4 skipped locally; scripts/lint.sh clean.

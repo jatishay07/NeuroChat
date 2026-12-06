@@ -19,8 +19,14 @@ from typing import Protocol
 
 import numpy as np
 
+from .athena_decode import ACCGYRO_CHANNELS
+from .athena_decode import select_optics_channels
+
 EEG_CHANNELS = ["TP9", "AF7", "AF8", "TP10"]
 EEG_SRATE = 256.0
+# The Athena's other sensors, at the rates athena_decode.SENSORS lists.
+OPTICS_SRATE = 64.0  # fNIRS and PPG light channels, arbitrary units
+MOTION_SRATE = 52.0  # accelerometer in g, then gyroscope in degrees/second
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,14 @@ class DeviceInfo:
     name: str
     address: str
     rssi: int | None = None
+
+
+@dataclass(frozen=True)
+class AuxStream:
+    """One of the headset's other sensors, streamed next to the EEG."""
+
+    channels: tuple[str, ...]
+    srate: float
 
 
 class BackendError(RuntimeError):
@@ -45,6 +59,12 @@ class Backend(Protocol):
         """New EEG samples since the last call, channels × samples, in µV."""
         ...
 
+    # A backend that also streams the other sensors has two more members, which
+    # the manager looks for:
+    #   aux: dict[str, AuxStream], "optics" and "motion", listed once seen
+    #   read_aux() -> dict[str, np.ndarray], new samples per sensor since the
+    #     last call, channels × samples
+
 
 class SimulatedBackend:
     """Fake Athena: four channels of 1/f-ish noise with an alpha rhythm.
@@ -53,11 +73,19 @@ class SimulatedBackend:
     `engagement` (a level from 0 to 1, or a function of seconds since
     connecting) streams synthetic EEG with that engagement instead (see
     synthetic.py), which the tutor then treats as meaningful.
+
+    It also streams made-up optics (a heartbeat on a steady level) and motion
+    (a still head), so recordings and anything built on those sensors can be
+    tried without a headset.
     """
 
     channels = EEG_CHANNELS
     srate = EEG_SRATE
     simulated = True
+    aux = {
+        "optics": AuxStream(tuple(select_optics_channels(16)), OPTICS_SRATE),
+        "motion": AuxStream(tuple(ACCGYRO_CHANNELS), MOTION_SRATE),
+    }
 
     def __init__(
         self, bad_channel: str | None = None, seed: int = 7, engagement=None
@@ -67,8 +95,11 @@ class SimulatedBackend:
         self.synthetic_eeg = engagement is not None
         self._stream = None
         self._rng = np.random.default_rng(seed)
+        # Its own generator, so the EEG is the same with or without a reader.
+        self._aux_rng = np.random.default_rng(seed + 1)
         self._t0: float | None = None
         self._sent = 0
+        self._aux_sent: dict[str, int] = {}
 
     async def scan(self, timeout: float) -> list[DeviceInfo]:
         await asyncio.sleep(min(timeout, 0.2))
@@ -84,6 +115,7 @@ class SimulatedBackend:
         await asyncio.sleep(0.1)
         self._t0 = time.monotonic()
         self._sent = 0
+        self._aux_sent = {}
         if self.engagement is not None:
             from ..synthetic import SyntheticStream
 
@@ -124,6 +156,29 @@ class SimulatedBackend:
         if self.bad_channel in self.channels:
             data[self.channels.index(self.bad_channel)] = 800.0
         return data
+
+    def read_aux(self) -> dict[str, np.ndarray]:
+        if self._t0 is None:
+            return {}
+        elapsed = time.monotonic() - self._t0
+        out = {}
+        for name, stream in self.aux.items():
+            sent = self._aux_sent.get(name, 0)
+            due = int(elapsed * stream.srate)
+            n = due - sent
+            if n <= 0:
+                continue
+            self._aux_sent[name] = due
+            t = (sent + np.arange(n)) / stream.srate
+            noise = self._aux_rng.normal(0, 1.0, (len(stream.channels), n))
+            if name == "optics":
+                pulse = 0.05 * np.sin(2 * np.pi * 1.1 * t)  # 66 beats a minute
+                out[name] = 10.0 + pulse + 0.005 * noise
+            else:
+                still = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0])[:, None]
+                jitter = np.array([0.002] * 3 + [0.3] * 3)[:, None]
+                out[name] = still + jitter * noise
+        return out
 
 
 class MuseBackend:

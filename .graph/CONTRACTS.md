@@ -27,6 +27,8 @@ Muse BLE: service 0xfe8d, chars 273e0001/0013/0014, init `v6 s h p1041 s dc001 d
 ### /ws/device — owner: graph (interim) · used by: portal app.js (connect screen, live waveforms)
 Server → client, on every change: `{"state","error","devices":[...],"device","channels","quality",
 "srate","simulated","wave"}`; `wave` = 4 channels × 60 points (2 s at 4 Hz) while streaming, else null.
+Added 2026-11-17 (athena-streams): `"streams"` = `{"optics"|"motion": {"channels":[...],"srate","samples"}}`
+for the headset's other sensors while streaming, else `{}`; `samples` counts up from the connection.
 HTTP: `GET /api/device`, `POST /api/device/scan?timeout=`, `POST /api/device/connect {address}`,
 `POST /api/device/disconnect`.
 
@@ -60,6 +62,18 @@ summary (409 if not). Files: `data/sessions/<id>/` (or `$NEUROCHAT_DATA/sessions
 
 - `DeviceManager.samples_between(t0, t1) -> (monotonic times, ch×samples)`, samples after t0 — owner:
   graph (interim) · used by: reading-signals (session_record.py).
+- `DeviceManager.eeg_count() -> int` and `DeviceManager.eeg_since(seen=0) -> (monotonic times,
+  ch×samples)`, the EEG after the first `seen` samples since connecting — owner: graph (interim; added
+  by athena-streams) · used by: session_record.py, which no longer records through `samples_between`.
+- `DeviceManager.streams() -> {name: {channels, srate, samples}}` and
+  `DeviceManager.aux_since(name, seen=0) -> (monotonic times, ch×samples)`, the samples after the first
+  `seen` since connecting (last 180 s at most) — owner: graph (interim; added by athena-streams) · used
+  by: session_record.py. Names: `optics` (64 Hz, OPTICS_* channels, 4/8/16 by preset), `motion` (52 Hz,
+  ACC_X/Y/Z in g, GYRO_X/Y/Z in degrees/second). A backend offers them with `aux: {name: AuxStream}` +
+  `read_aux() -> {name: ch×samples}`; `BrowserHeadset` and `SimulatedBackend` do, `MuseBackend` not yet.
+- `SessionRecorder(..., streams=, aux_since=)` saves them as `optics.csv` / `motion.csv` (`t`, one
+  column per channel) and `summary.json` gains `streams`; `load_aux(path, name) -> (t, ch×samples,
+  channels)` — owner: reading-signals (added by athena-streams).
 - `companion.eyemove.detect(eeg, srate, gain_uv_per_deg=None) -> EyeEvents` (saccades, blinks,
   clenches) — owner: reading-signals.
 

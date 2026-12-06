@@ -1,3 +1,4 @@
+from .backends import AuxStream
 from .backends import Backend
 from .backends import BackendError
 from .backends import DeviceInfo
@@ -7,6 +8,7 @@ from .browser import BrowserHeadset
 from .manager import DeviceManager
 
 __all__ = [
+    "AuxStream",
     "Backend",
     "BackendError",
     "BrowserHeadset",
