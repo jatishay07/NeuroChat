@@ -30,8 +30,9 @@ from the first packet rather than hard-coded.
   `motion.csv` (`t` on the same clock as `eeg.csv`, one column per channel), `summary.json` gains
   `streams`, and `load_aux(path, name)` reads them back.
 
-Backends without `read_aux` (today `MuseBackend`, the OpenMuse + LSL path) stream EEG exactly as
-before.
+Backends without `read_aux` stream EEG exactly as before: today `MuseBackend` (the OpenMuse + LSL
+path) and `RecordingBackend` (`--replay`, whose public Muse files hold EEG only), so `streams` stays
+empty with those.
 
 ## Bug fix: live recordings lost about 5% of their EEG
 
@@ -51,8 +52,8 @@ stamped between the last sample and now so times never run backwards. The same c
 9 new tests in `tests/test_browser_headset.py`, `tests/test_device_manager.py` and
 `tests/test_session_record.py`: decoding optics and motion from OpenMuse's real p1041 packets,
 reading by count with no skipped or repeated sample, the 180 s ring, a headset reconnecting
-mid-recording, and a live recording that keeps every EEG sample. Full suite: 94 passed, 4 skipped
-(browser checks that need Node Playwright); `scripts/lint.sh` clean.
+mid-recording, and a live recording that keeps every EEG sample. Full suite on the branch merged with `main` at 8f98e3c (#49–#52): 94 passed, 5 skipped (3 browser checks
+that need Node Playwright, 2 that need `NEUROCHAT_BIRD_DATA`); `scripts/lint.sh` clean with ruff 0.17.6.
 
 ## How it relates to the engagement score
 

@@ -14,7 +14,7 @@ Owned by the `athena-streams` thread; only it edits this file.
 
 ## State
 
-- Node: Reviewer → PR pending. Last: `[Tester] A1 → 9 new tests, full suite 94 passed, 4 skipped, scripts/lint.sh clean → Reviewer → ok → PR when the contributor pushes`.
+- Node: Reviewer → PR pending. Branch `athena-streams` pushed 2026-12-06; no PR yet. Last: `[Tester] A1 merged with main 8f98e3c → no conflicts, 94 passed, 5 skipped (Playwright ×3, NEUROCHAT_BIRD_DATA ×2), lint clean with ruff 0.17.6 → Reviewer → ok → PR`.
 - Retries: tester 0/3, reviewer 0/2.
 - What changed: `BrowserHeadset.feed` used to keep only `parse_message(...)["EEG"]`; it now also keeps
   OPTICS and ACCGYRO (`read_aux()`, `aux`). `DeviceManager` keeps the last 180 s of each in a ring with

@@ -37,4 +37,4 @@ Newest last. Mark handled messages `[done]`.
   manager.py (`streams()`, `aux_since(name, seen)`, `streams` in `status()`; `eeg_count()`,
   `eeg_since(seen)` for the recorder, and `_append` keeps times increasing in a burst), `__init__.py`.
   `window`, `eeg_between` and `samples_between` are unchanged. /ws/device gains one field (`streams`); CONTRACTS.md and DECISIONS.md updated.
-  Tests: 94 passed, 4 skipped locally; scripts/lint.sh clean.
+  Tests on the branch merged with main 8f98e3c: 94 passed, 5 skipped locally; scripts/lint.sh clean (ruff 0.17.6).
