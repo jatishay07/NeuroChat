@@ -28,7 +28,7 @@ dev = [
   "pytest>=8",
   "httpx>=0.27",
   "ruff==0.17.6",
-  "shfmt-py==4.2.0",
+  "shfmt-py==4.3.0",
   "shellcheck-py==0.11.0.1",
 ]
 
