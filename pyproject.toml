@@ -29,7 +29,7 @@ dev = [
   "httpx>=0.27",
   "ruff==0.17.6",
   "shfmt-py==4.2.0",
-  "shellcheck-py==0.11.0.1",
+  "shellcheck-py==0.12.0.1",
 ]
 
 [tool.setuptools]
